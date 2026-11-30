@@ -459,7 +459,6 @@ def _register_mac(key: str, display_name: str, workdir: Path, spawn: str, rc: li
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
     # remote-control은 터미널이 없으면 연결되지 않으므로 script로 pty를 붙여 실행한다.
-    # 입력이 끊기면(EOF) 종료되므로 tail -f /dev/null 로 stdin을 열어 둔다.
     cmd = ["/usr/bin/script", "-q", "/dev/null", claude_bin, *rc]
     log = str(_log_path(key))
     uv = _find_bin("uv")
@@ -467,14 +466,18 @@ def _register_mac(key: str, display_name: str, workdir: Path, spawn: str, rc: li
     if not script.exists():
         script = Path(__file__).resolve()
     server = " ".join(shlex.quote(a) for a in cmd)
+    # stdin이 EOF가 되면 remote-control이 종료되므로 `tail -f /dev/null |`로 stdin을 열어 둔다.
+    # tail은 스스로 끝나지 않아 서버가 죽어도 sh가 계속 기다리고 launchd가 재시작하지 못하므로,
+    # 서버가 끝나면 `kill -TERM 0`으로 작업 그룹 전체를 종료해 launchd(KeepAlive)가 다시 띄우게 한다.
     if uv:
         # 출력을 log-pipe로 보내 로그 크기를 제한한다. launchd의 stdout 파일은 쓰지 않는다.
         pipe = " ".join(shlex.quote(a) for a in (uv, "run", "--script", str(script), "log-pipe", log))
-        args = ["/bin/sh", "-c", f"tail -f /dev/null | {server} 2>&1 | {pipe}"]
+        args = ["/bin/sh", "-c", f"tail -f /dev/null | {{ {server} 2>&1 | {pipe}; kill -TERM 0; }}"]
         out_path = "/dev/null"
-    else:  # uv가 없으면 예전 방식 (로그 크기 제한 없음)
-        args = ["/bin/sh", "-c", f"tail -f /dev/null | exec {server}"]
+    else:  # uv가 없으면 로그 크기 제한 없이 launchd 로그 파일에 직접 기록
+        args = ["/bin/sh", "-c", f"tail -f /dev/null | {{ {server}; kill -TERM 0; }}"]
         out_path = log
+
     plist = {
         "Label": _label(key),
         "ProgramArguments": args,
