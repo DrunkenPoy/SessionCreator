@@ -17,6 +17,7 @@ Claude 앱(Code 탭)에서 프로젝트별로 새 세션을 만들 수 있게 �
   install-manager                          관리 세션 서버를 상시 실행으로 등록
   uninstall-manager                        관리 세션 서버 등록 해제
   run-server <label>                       (Windows 내부용) 서버 감독 루프
+  log-pipe <log>                           (macOS 내부용) 로그 크기 제한 기록기
   show-config                              현재 설정 출력
   serve (기본)                             MCP 서버로 실행
 
@@ -68,6 +69,7 @@ DEFAULT_MANAGER_NAME = "세션관리"
 MD_BEGIN = "<!-- session-hub:begin -->"
 MD_END = "<!-- session-hub:end -->"
 
+LOG_MAX_BYTES = 10_000_000  # 로그가 이 크기를 넘으면 .old로 넘기고 새로 시작 (최대 약 2배 사용)
 RESTART_DELAY = 30  # 서버가 죽으면 이만큼 기다렸다가 재시작(초)
 SPAWN_MODES = ("auto", "worktree", "same-dir")
 PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
@@ -260,6 +262,43 @@ def _tail(path: Path, lines: int) -> str:
     return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
 
 
+class _CappedLog:
+    """크기 제한이 있는 로그 파일. 넘치면 `<log>.old`로 교체하고 새로 쓴다."""
+
+    def __init__(self, path: Path, max_bytes: int = LOG_MAX_BYTES):
+        self.path, self.max_bytes = Path(path), max_bytes
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists() and self.path.stat().st_size > max_bytes:  # 이미 너무 커진 로그는 끝부분만 남긴다
+            with open(self.path, "rb") as f:
+                f.seek(-1_000_000, os.SEEK_END)
+                keep = f.read()
+            self.path.write_bytes(keep)
+        self.f = open(self.path, "ab")
+
+    def write(self, data: bytes) -> None:
+        self.f.write(data)
+        self.f.flush()
+        if self.f.tell() > self.max_bytes:
+            self.f.close()
+            os.replace(self.path, self.path.with_name(self.path.name + ".old"))
+            self.f = open(self.path, "ab")
+
+    def close(self) -> None:
+        self.f.close()
+
+
+def _log_pipe(log: str) -> None:
+    """(macOS 내부용) stdin을 크기 제한 로그에 기록한다. launchd는 stdout 크기를 제한할 수 없어 이걸 거친다."""
+    out = _CappedLog(Path(log))
+    src = sys.stdin.buffer
+    while True:
+        chunk = src.read1(65536)
+        if not chunk:
+            break
+        out.write(chunk)
+    out.close()
+
+
 def _bootout_mac(key: str) -> None:
     _run([LAUNCHCTL, "bootout", f"{_domain()}/{_label(key)}"])
     for _ in range(10):
@@ -393,26 +432,23 @@ def _run_server_loop(label: str) -> None:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     pid_file = AGENTS_DIR / f"{label}.pid"
     pid_file.write_text(str(os.getpid()))
-    log = Path(spec["log"])
-    log.parent.mkdir(parents=True, exist_ok=True)
+    log = _CappedLog(Path(spec["log"]))
     env = {**os.environ, **spec["env"]}
     argv = list(spec["argv"])
     if argv[0].lower().endswith((".cmd", ".bat")):
         argv = ["cmd.exe", "/c"] + argv
+    def note(msg: str) -> None:
+        log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n".encode("utf-8"))
+
     while spec_path.exists():
-        if log.exists() and log.stat().st_size > 1_000_000:
-            log.replace(log.with_suffix(".log.old"))
-        with open(log, "a", encoding="utf-8", errors="replace") as f:
-            f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} 시작: {' '.join(argv)}\n")
-            f.flush()
-            proc = PtyProcess.spawn(argv, cwd=spec["cwd"], env=env)  # 입력을 닫지 않으므로 EOF로 종료되지 않는다
-            try:
-                while True:
-                    f.write(proc.read(4096))
-                    f.flush()
-            except EOFError:
-                pass
-            f.write(f"\n--- 종료 (exit {proc.exitstatus}), {RESTART_DELAY}초 후 재시작\n")
+        note(f"시작: {' '.join(argv)}")
+        proc = PtyProcess.spawn(argv, cwd=spec["cwd"], env=env)  # 입력을 닫지 않으므로 EOF로 종료되지 않는다
+        try:
+            while True:
+                log.write(proc.read(4096).encode("utf-8", errors="replace"))
+        except EOFError:
+            pass
+        note(f"종료 (exit {proc.exitstatus}), {RESTART_DELAY}초 후 재시작")
         time.sleep(RESTART_DELAY)
     pid_file.unlink(missing_ok=True)
 
@@ -425,9 +461,20 @@ def _register_mac(key: str, display_name: str, workdir: Path, spawn: str, rc: li
     # remote-control은 터미널이 없으면 연결되지 않으므로 script로 pty를 붙여 실행한다.
     # 입력이 끊기면(EOF) 종료되므로 tail -f /dev/null 로 stdin을 열어 둔다.
     cmd = ["/usr/bin/script", "-q", "/dev/null", claude_bin, *rc]
-    args = ["/bin/sh", "-c", "tail -f /dev/null | exec " + " ".join(shlex.quote(a) for a in cmd)]
-
     log = str(_log_path(key))
+    uv = _find_bin("uv")
+    script = INSTALL_DIR / "session_hub_mcp.py"
+    if not script.exists():
+        script = Path(__file__).resolve()
+    server = " ".join(shlex.quote(a) for a in cmd)
+    if uv:
+        # 출력을 log-pipe로 보내 로그 크기를 제한한다. launchd의 stdout 파일은 쓰지 않는다.
+        pipe = " ".join(shlex.quote(a) for a in (uv, "run", "--script", str(script), "log-pipe", log))
+        args = ["/bin/sh", "-c", f"tail -f /dev/null | {server} 2>&1 | {pipe}"]
+        out_path = "/dev/null"
+    else:  # uv가 없으면 예전 방식 (로그 크기 제한 없음)
+        args = ["/bin/sh", "-c", f"tail -f /dev/null | exec {server}"]
+        out_path = log
     plist = {
         "Label": _label(key),
         "ProgramArguments": args,
@@ -443,8 +490,8 @@ def _register_mac(key: str, display_name: str, workdir: Path, spawn: str, rc: li
         "KeepAlive": True,
         "ThrottleInterval": RESTART_DELAY,
         "ProcessType": "Interactive",
-        "StandardOutPath": log,
-        "StandardErrorPath": log,
+        "StandardOutPath": out_path,
+        "StandardErrorPath": out_path,
     }
     path = _plist_path(key)
     _bootout(key)
@@ -723,6 +770,8 @@ def main() -> None:
     sub.add_parser("install-manager")
     r = sub.add_parser("run-server", help="(Windows 내부용) 서버 감독 루프")
     r.add_argument("label")
+    lp = sub.add_parser("log-pipe", help="(macOS 내부용) stdin을 크기 제한 로그에 기록")
+    lp.add_argument("log")
     sub.add_parser("uninstall-manager")
     sub.add_parser("show-config")
     sub.add_parser("serve")
@@ -732,6 +781,8 @@ def main() -> None:
         cmd_setup(a.root, a.name, not a.no_mcp, a.force)
     elif a.cmd == "run-server":
         _run_server_loop(a.label)
+    elif a.cmd == "log-pipe":
+        _log_pipe(a.log)
     elif a.cmd == "install-manager":
         cmd_install_manager()
     elif a.cmd == "uninstall-manager":
