@@ -82,6 +82,7 @@ uv run --script session_hub_mcp.py setup ~/Projects   # 루트 폴더
 - 각 서버는 `claude remote-control --spawn <auto|worktree|same-dir> --name <프로젝트>`를 launchd 에이전트(`RunAtLoad`, `KeepAlive`)로 실행하므로 재부팅 후에도 다시 뜹니다. `auto`는 커밋이 하나 이상 있는 git 레포면 `worktree`, 아니면 `same-dir`입니다.
 - `claude remote-control`은 터미널이 없으면 연결되지 않아서, 에이전트가 `script`(pty) 아래에서 stdin을 열어 둔 채 실행합니다.
 - `create_project`는 launchd 에이전트가 신뢰 확인창에 답할 수 없어서 새 폴더를 자동으로 신뢰 처리합니다 (타임스탬프 백업 후 `~/.claude.json` 수정). 이 도구로 만든 폴더는 Claude의 폴더 신뢰 확인을 건너뛴다는 점에 유의하세요.
+- 서버는 `--no-create-session-in-dir`로 시작합니다. `claude remote-control`은 기본적으로 시작할 때마다 빈 세션을 하나 미리 만들기 때문에, 그대로 두면 재부팅할 때마다 기존 세션과 새 세션이 둘씩 보입니다. 세션은 필요할 때 Code 탭에서 만드세요. 예전 동작이 필요하면 `create_project` / `start_session_server`에 `pre_create_session=true`를 주세요. 이전 버전으로 등록한 서버는 `start_session_server`로 한 번 다시 등록해야 적용되며, 그 서버는 이때 재시작됩니다.
 - 로그: `~/Library/Logs/session-hub/`, LaunchAgent: `~/Library/LaunchAgents/com.sessionhub.rc.*.plist`
 - **Windows**: 서버마다 시작프로그램 폴더에 숨김 `.vbs` 런처가 만들어지고(관리자 권한 불필요, 로그인 시 실행), 이것이 `session_hub_mcp.py run-server <label>` 감독 프로세스를 띄웁니다. 감독 프로세스는 `pywinpty`(uv가 자동 설치)로 pty 안에서 `claude remote-control`을 실행하고, 종료되면 30초 후 재시작합니다. 등록 정보: `~/.config/session-hub/servers/`, 로그: `%LOCALAPPDATA%\session-hub\logs\`. 부팅이 아니라 로그인 시점에 시작됩니다.
 

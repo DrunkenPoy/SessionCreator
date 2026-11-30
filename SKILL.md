@@ -70,11 +70,13 @@ For a local MCP client that accepts a `mcpServers` JSON object, use this templat
 | --- | --- |
 | List projects or find a project name | Call `list_projects` and use the exact name returned. |
 | Create a project | Call `create_project` with `name` and any user-provided `description`. Git initialization and server startup default to true. Set `start_server=false` for a folder-only request. |
-| Start or restart a server for an existing project | Call `start_session_server` with its exact name. Leave `spawn` at `auto` unless the user requests a specific mode. |
+| Start or restart a server for an existing project | Call `start_session_server` with its exact name. Leave `spawn` at `auto` unless the user requests a specific mode. Leave `pre_create_session` at its default `false`. Re-running this tool on an already registered project restarts it with the current settings. |
 | Check why a server is unavailable | Call `server_status` with its name. Use `__manager__` for the root manager. Report the relevant log lines. |
 | Stop a project server | Call `stop_session_server`. Set `unregister=false` for a temporary stop. The default `unregister=true` also removes its automatic startup registration. Project files are preserved. |
 
 After creating a project with startup enabled or starting a server, call `server_status`. Check both the process state and recent logs before reporting a successful Remote Control connection. On Windows, a running supervisor alone only confirms that the supervisor is alive. If connection evidence is missing, report the observed state and have the user check the Claude app's **Code** tab.
+
+By default servers start with `--no-create-session-in-dir`. Without it, Remote Control creates a fresh empty session every time a server starts, so after each reboot the Code tab would show the session the user already had plus a new one. The user creates sessions from the **Code** tab on demand. Set `pre_create_session=true` only if the user explicitly wants a ready-made empty session at every start. Servers registered before this setting existed keep creating that extra session until they are re-registered with `start_session_server`; do this only when the user asks, because a restart ends that server's running sessions.
 
 Creating a project with startup enabled backs up and updates `~/.claude.json` to trust the new folder. For an existing folder with a trust error, ask the user to review its trust prompt in local Claude Code. Use `trust_project` only when there is a trust error and the user explicitly asks you to mark that folder as trusted. Keep Claude Code's default permission mode.
 

@@ -320,20 +320,35 @@ def _unregister(key: str) -> bool:
     return removed
 
 
+def _rc_args(display_name: str, spawn: str, permission_mode: str | None, pre_create_session: bool) -> list[str]:
+    """`claude remote-control` 인자 (claude 실행 파일 경로 제외).
+
+    remote-control은 기본적으로 시작할 때마다 작업 폴더에 세션을 하나 미리 만든다
+    (--create-session-in-dir). 재부팅/재시작 때마다 서버가 다시 뜨므로, 그대로 두면
+    기존에 쓰던 세션과 새로 미리 만들어진 세션이 둘씩 보인다. 그래서 기본은 끈다.
+    """
+    args = ["remote-control", "--spawn", spawn, "--name", display_name]
+    if not pre_create_session:
+        args.append("--no-create-session-in-dir")
+    if permission_mode:
+        args += ["--permission-mode", permission_mode]
+    return args
+
+
 def _register(key: str, display_name: str, workdir: Path, spawn: str,
-              permission_mode: str | None) -> dict:
+              permission_mode: str | None, pre_create_session: bool = False) -> dict:
     _check_platform()
     if permission_mode and permission_mode not in PERMISSION_MODES:
         raise ValueError(f"permission_mode는 {PERMISSION_MODES} 중 하나여야 합니다.")
-    return (_register_win if IS_WIN else _register_mac)(key, display_name, workdir, spawn, permission_mode)
+    rc = _rc_args(display_name, spawn, permission_mode, pre_create_session)
+    return (_register_win if IS_WIN else _register_mac)(key, display_name, workdir, spawn, rc)
 
 
 def _vbs_quote(s: str) -> str:
     return s.replace('"', '""')
 
 
-def _register_win(key: str, display_name: str, workdir: Path, spawn: str,
-                  permission_mode: str | None) -> dict:
+def _register_win(key: str, display_name: str, workdir: Path, spawn: str, rc: list[str]) -> dict:
     claude_bin = _find_claude()
     uv = _find_bin("uv")
     if not uv:
@@ -345,9 +360,7 @@ def _register_win(key: str, display_name: str, workdir: Path, spawn: str,
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     STARTUP_DIR.mkdir(parents=True, exist_ok=True)
 
-    argv = [claude_bin, "remote-control", "--spawn", spawn, "--name", display_name]
-    if permission_mode:
-        argv += ["--permission-mode", permission_mode]
+    argv = [claude_bin, *rc]
     log = str(_log_path(key))
     spec = {"label": _label(key), "key": key, "argv": argv, "cwd": str(workdir), "log": log,
             "env": {"SESSION_HUB_ROOT": str(_root()), "SESSION_HUB_PROJECT": key}}
@@ -404,18 +417,14 @@ def _run_server_loop(label: str) -> None:
     pid_file.unlink(missing_ok=True)
 
 
-def _register_mac(key: str, display_name: str, workdir: Path, spawn: str,
-                  permission_mode: str | None) -> dict:
+def _register_mac(key: str, display_name: str, workdir: Path, spawn: str, rc: list[str]) -> dict:
     claude_bin = _find_claude()
     AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
     # remote-control은 터미널이 없으면 연결되지 않으므로 script로 pty를 붙여 실행한다.
     # 입력이 끊기면(EOF) 종료되므로 tail -f /dev/null 로 stdin을 열어 둔다.
-    cmd = ["/usr/bin/script", "-q", "/dev/null", claude_bin, "remote-control",
-           "--spawn", spawn, "--name", display_name]
-    if permission_mode:
-        cmd += ["--permission-mode", permission_mode]
+    cmd = ["/usr/bin/script", "-q", "/dev/null", claude_bin, *rc]
     args = ["/bin/sh", "-c", "tail -f /dev/null | exec " + " ".join(shlex.quote(a) for a in cmd)]
 
     log = str(_log_path(key))
@@ -500,7 +509,7 @@ def list_projects() -> dict:
 
 def create_project(name: str, description: str = "", git_init: bool = True,
                    start_server: bool = True, spawn: str = "auto",
-                   permission_mode: str | None = None) -> dict:
+                   permission_mode: str | None = None, pre_create_session: bool = False) -> dict:
     """루트 아래에 새 프로젝트 폴더를 만들고, 원하면 그 폴더 전용 세션 서버까지 띄운다."""
     path = _project_dir(name)
     if path.exists():
@@ -527,16 +536,20 @@ def create_project(name: str, description: str = "", git_init: bool = True,
     if start_server:
         # launchd 서버는 터미널이 없어 신뢰 확인창에 답할 수 없으므로 미리 신뢰 처리한다.
         result["trust"] = _trust_path(path)
-        result["server"] = start_session_server(path.name, spawn=spawn, permission_mode=permission_mode)
+        result["server"] = start_session_server(path.name, spawn=spawn, permission_mode=permission_mode,
+                                              pre_create_session=pre_create_session)
     return result
 
 
-def start_session_server(name: str, spawn: str = "auto", permission_mode: str | None = None) -> dict:
-    """기존 프로젝트 폴더에 세션 서버를 등록(또는 재시작)한다. 재부팅 후에도 자동 실행된다."""
+def start_session_server(name: str, spawn: str = "auto", permission_mode: str | None = None,
+                         pre_create_session: bool = False) -> dict:
+    """기존 프로젝트 폴더에 세션 서버를 등록(또는 재시작)한다. 재부팅 후에도 자동 실행된다.
+    pre_create_session=False(기본)면 서버가 뜰 때마다 빈 세션을 자동으로 만들지 않는다(재부팅 후 세션 중복 방지).
+    이미 등록된 서버에 이 설정을 적용하려면 이 도구로 다시 등록(재시작)해야 한다."""
     path = _project_dir(name)
     if not path.is_dir():
         raise FileNotFoundError(f"프로젝트 폴더가 없습니다: {path}")
-    return _register(path.name, path.name, path, _resolve_spawn(path, spawn), permission_mode)
+    return _register(path.name, path.name, path, _resolve_spawn(path, spawn), permission_mode, pre_create_session)
 
 
 def stop_session_server(name: str, unregister: bool = True) -> dict:
