@@ -72,7 +72,7 @@ MD_END = "<!-- session-hub:end -->"
 LOG_MAX_BYTES = 10_000_000  # 로그가 이 크기를 넘으면 .old로 넘기고 새로 시작 (최대 약 2배 사용)
 RESTART_DELAY = 30  # 서버가 죽으면 이만큼 기다렸다가 재시작(초)
 SPAWN_MODES = ("auto", "worktree", "same-dir")
-PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "bypassPermissions")
 _BAD_NAME = re.compile(r"[/\\:\x00-\x1f\x7f]")
 
 MANAGER_CLAUDE_MD = f"""{MD_BEGIN}
